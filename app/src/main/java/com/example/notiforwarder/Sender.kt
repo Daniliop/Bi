@@ -13,14 +13,23 @@ import java.net.URL
 object Sender {
 
     private var context: Context? = null
+
     private val WORKER_URL = BuildConfig.WORKER_URL
     private val SECRET_TOKEN = BuildConfig.SECRET_TOKEN
-    private const val queueFileName = "pending_notifications.json"
+
+    private const val queueFileName =
+        "pending_notifications.json"
+
     private val mutex = Mutex()
+    private val sendMutex = Mutex()
 
     fun init(appContext: Context) {
         context = appContext.applicationContext
     }
+
+    // ======================================================
+    // SEND NEW NOTIFICATION
+    // ======================================================
 
     suspend fun send(
         app: String,
@@ -29,103 +38,267 @@ object Sender {
         text: String,
         time: Long
     ) {
-        if (WORKER_URL.isBlank() || SECRET_TOKEN.isBlank()) return
 
-        val payload = JSONObject().apply {
-            put("app", app)
-            put("package", pkg)
-            put("title", title)
-            put("text", text)
-            put("time", time.toString())
-        }
+        sendMutex.withLock {
 
-        val success = sendToServer(payload)
+            // ۵ ثانیه تأخیر
+            delay(5000)
 
-        if (success) {
-            drainQueue()
-        } else {
-            saveToQueue(payload)
-        }
-    }
+            if (
+                WORKER_URL.isBlank() ||
+                SECRET_TOKEN.isBlank()
+            ) {
+                return
+            }
 
-    private suspend fun sendToServer(payload: JSONObject): Boolean {
-        return withContext(Dispatchers.IO) {
-            try {
-                val url = URL(WORKER_URL)
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("X-API-Key", SECRET_TOKEN)
-                conn.connectTimeout = 10000
-                conn.readTimeout = 10000
-                conn.doOutput = true
+            val payload =
+                JSONObject().apply {
 
-                OutputStreamWriter(conn.outputStream).use {
-                    it.write(payload.toString())
+                    put("app", app)
+                    put("package", pkg)
+                    put("title", title)
+                    put("text", text)
+                    put("time", time.toString())
                 }
 
-                val code = conn.responseCode
-                conn.disconnect()
+            val success =
+                sendToServer(payload)
 
-                code in 200..299
-            } catch (e: Exception) {
-                false
+            if (success) {
+
+                // مهم:
+                // اینجا drainQueueLocked صدا زده می‌شود
+                // تا دوباره sendMutex گرفته نشود.
+                drainQueueLocked()
+
+            } else {
+
+                saveToQueue(payload)
             }
         }
     }
 
-    private suspend fun saveToQueue(payload: JSONObject) {
-        mutex.withLock {
-            withContext(Dispatchers.IO) {
-                try {
-                    val ctx = context ?: return@withContext
-                    if (payload.length() <= 2) return@withContext
+    // ======================================================
+    // SEND TO WORKER
+    // ======================================================
 
-                    val file = File(ctx.filesDir, queueFileName)
-                    file.appendText(payload.toString() + "\n")
+    private suspend fun sendToServer(
+        payload: JSONObject
+    ): Boolean {
+
+        return withContext(Dispatchers.IO) {
+
+            var conn: HttpURLConnection? = null
+
+            try {
+
+                val url =
+                    URL(WORKER_URL)
+
+                conn =
+                    url.openConnection()
+                        as HttpURLConnection
+
+                conn.requestMethod =
+                    "POST"
+
+                conn.setRequestProperty(
+                    "Content-Type",
+                    "application/json"
+                )
+
+                conn.setRequestProperty(
+                    "X-API-Key",
+                    SECRET_TOKEN
+                )
+
+                conn.connectTimeout =
+                    10000
+
+                conn.readTimeout =
+                    10000
+
+                conn.doOutput =
+                    true
+
+                OutputStreamWriter(
+                    conn.outputStream
+                ).use { writer ->
+
+                    writer.write(
+                        payload.toString()
+                    )
+
+                    writer.flush()
+                }
+
+                val code =
+                    conn.responseCode
+
+                // فقط برای Worker فعلی:
+                // HTTP 2xx به‌عنوان موفقیت کافی است.
+                code in 200..299
+
+            } catch (_: Exception) {
+
+                false
+
+            } finally {
+
+                conn?.disconnect()
+            }
+        }
+    }
+
+    // ======================================================
+    // SAVE TO QUEUE
+    // ======================================================
+
+    private suspend fun saveToQueue(
+        payload: JSONObject
+    ) {
+
+        mutex.withLock {
+
+            withContext(Dispatchers.IO) {
+
+                try {
+
+                    val ctx =
+                        context
+                            ?: return@withContext
+
+                    if (
+                        payload.length() <= 2
+                    ) {
+                        return@withContext
+                    }
+
+                    val file =
+                        File(
+                            ctx.filesDir,
+                            queueFileName
+                        )
+
+                    file.appendText(
+                        payload.toString() + "\n"
+                    )
+
                 } catch (_: Exception) {
                 }
             }
         }
     }
+
+    // ======================================================
+    // DRAIN QUEUE
+    // ======================================================
 
     suspend fun drainQueue() {
-        mutex.withLock {
-            withContext(Dispatchers.IO) {
-                try {
-                    val ctx = context ?: return@withContext
-                    val file = File(ctx.filesDir, queueFileName)
-                    if (!file.exists()) return@withContext
 
-                    val lines = file.readLines().toMutableList()
-                    val iterator = lines.iterator()
-                    var changed = false
+        sendMutex.withLock {
 
-                    while (iterator.hasNext()) {
-                        val line = iterator.next()
-                        try {
-                            val json = JSONObject(line)
-                            val success = sendToServer(json)
-                            if (success) {
-                                iterator.remove()
-                                changed = true
-                            } else {
-                                break
-                            }
-                        } catch (e: Exception) {
+            drainQueueLocked()
+        }
+    }
+
+    // ======================================================
+    // DRAIN QUEUE INTERNAL
+    // بدون گرفتن دوباره sendMutex
+    // ======================================================
+
+    private suspend fun drainQueueLocked() {
+
+        withContext(Dispatchers.IO) {
+
+            try {
+
+                val ctx =
+                    context
+                        ?: return@withContext
+
+                val file =
+                    File(
+                        ctx.filesDir,
+                        queueFileName
+                    )
+
+                if (!file.exists()) {
+                    return@withContext
+                }
+
+                val lines =
+                    file.readLines()
+                        .toMutableList()
+
+                val iterator =
+                    lines.iterator()
+
+                var changed =
+                    false
+
+                while (iterator.hasNext()) {
+
+                    val line =
+                        iterator.next()
+
+                    try {
+
+                        val json =
+                            JSONObject(line)
+
+                        // ۵ ثانیه قبل از هر ارسال صف
+                        delay(5000)
+
+                        val success =
+                            sendToServer(json)
+
+                        if (success) {
+
+                            iterator.remove()
+
+                            changed =
+                                true
+
+                        } else {
+
+                            // اگر سرور/اینترنت مشکل داشت،
+                            // این پیام و پیام‌های بعدی
+                            // در صف باقی بمانند.
                             break
                         }
-                    }
 
-                    if (changed) {
-                        if (lines.isEmpty()) {
-                            file.delete()
-                        } else {
-                            file.writeText(lines.joinToString("\n") + "\n")
-                        }
+                    } catch (_: Exception) {
+
+                        // پیام خراب:
+                        // فقط همان رکورد حذف می‌شود
+                        // و صف ادامه پیدا می‌کند.
+                        iterator.remove()
+
+                        changed =
+                            true
+
+                        continue
                     }
-                } catch (_: Exception) {
                 }
+
+                if (changed) {
+
+                    if (lines.isEmpty()) {
+
+                        file.delete()
+
+                    } else {
+
+                        file.writeText(
+                            lines.joinToString(
+                                "\n"
+                            ) + "\n"
+                        )
+                    }
+                }
+
+            } catch (_: Exception) {
             }
         }
     }
