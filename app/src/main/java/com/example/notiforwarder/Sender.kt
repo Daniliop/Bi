@@ -23,6 +23,13 @@ object Sender {
     private val mutex = Mutex()
     private val sendMutex = Mutex()
 
+    // ======================================================
+    // مدت نگهداری پیام در صف: ۷ روز
+    // ======================================================
+
+    private const val QUEUE_TTL =
+        7L * 24L * 60L * 60L * 1000L
+
     fun init(appContext: Context) {
         context = appContext.applicationContext
     }
@@ -54,11 +61,30 @@ object Sender {
             val payload =
                 JSONObject().apply {
 
-                    put("app", app)
-                    put("package", pkg)
-                    put("title", title)
-                    put("text", text)
-                    put("time", time.toString())
+                    put(
+                        "app",
+                        app
+                    )
+
+                    put(
+                        "package",
+                        pkg
+                    )
+
+                    put(
+                        "title",
+                        title
+                    )
+
+                    put(
+                        "text",
+                        text
+                    )
+
+                    put(
+                        "time",
+                        time.toString()
+                    )
                 }
 
             val success =
@@ -66,9 +92,7 @@ object Sender {
 
             if (success) {
 
-                // مهم:
-                // اینجا drainQueueLocked صدا زده می‌شود
-                // تا دوباره sendMutex گرفته نشود.
+                // بدون گرفتن دوباره sendMutex
                 drainQueueLocked()
 
             } else {
@@ -88,7 +112,8 @@ object Sender {
 
         return withContext(Dispatchers.IO) {
 
-            var conn: HttpURLConnection? = null
+            var conn:
+                HttpURLConnection? = null
 
             try {
 
@@ -135,8 +160,7 @@ object Sender {
                 val code =
                     conn.responseCode
 
-                // فقط برای Worker فعلی:
-                // HTTP 2xx به‌عنوان موفقیت کافی است.
+                // HTTP 2xx = موفق
                 code in 200..299
 
             } catch (_: Exception) {
@@ -173,6 +197,12 @@ object Sender {
                     ) {
                         return@withContext
                     }
+
+                    // زمان ورود به صف
+                    payload.put(
+                        "queuedAt",
+                        System.currentTimeMillis()
+                    )
 
                     val file =
                         File(
@@ -237,6 +267,9 @@ object Sender {
                 var changed =
                     false
 
+                val now =
+                    System.currentTimeMillis()
+
                 while (iterator.hasNext()) {
 
                     val line =
@@ -246,6 +279,34 @@ object Sender {
 
                         val json =
                             JSONObject(line)
+
+                        // ==================================================
+                        // بررسی تاریخ انقضای پیام
+                        // ==================================================
+
+                        val queuedAt =
+                            json.optLong(
+                                "queuedAt",
+                                0L
+                            )
+
+                        if (
+                            queuedAt > 0L &&
+                            now - queuedAt >= QUEUE_TTL
+                        ) {
+
+                            // پیام بیشتر از ۷ روز در صف بوده
+                            iterator.remove()
+
+                            changed =
+                                true
+
+                            continue
+                        }
+
+                        // ==================================================
+                        // ارسال پیام صف
+                        // ==================================================
 
                         // ۵ ثانیه قبل از هر ارسال صف
                         delay(5000)
@@ -262,9 +323,8 @@ object Sender {
 
                         } else {
 
-                            // اگر سرور/اینترنت مشکل داشت،
-                            // این پیام و پیام‌های بعدی
-                            // در صف باقی بمانند.
+                            // سرور یا اینترنت مشکل دارد.
+                            // پیام در صف باقی می‌ماند.
                             break
                         }
 
@@ -273,6 +333,7 @@ object Sender {
                         // پیام خراب:
                         // فقط همان رکورد حذف می‌شود
                         // و صف ادامه پیدا می‌کند.
+
                         iterator.remove()
 
                         changed =
@@ -281,6 +342,10 @@ object Sender {
                         continue
                     }
                 }
+
+                // ==================================================
+                // ذخیره تغییرات صف
+                // ==================================================
 
                 if (changed) {
 
