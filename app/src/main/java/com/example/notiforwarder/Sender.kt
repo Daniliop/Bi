@@ -1,4 +1,4 @@
-package com.example.notiforwarderPANEL
+package com.example.notiforwarder
 
 import android.content.Context
 import kotlinx.coroutines.*
@@ -9,35 +9,51 @@ import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.*
 
 object Sender {
 
     private var context: Context? = null
 
-    private val WORKER_URL = BuildConfig.WORKER_URL
-    private val SECRET_TOKEN = BuildConfig.SECRET_TOKEN
+    // =====================================================
+    // RUBIKA CONFIG (در کد - بدون Secrets)
+    // =====================================================
+    private const val RUBIKA_BOT_TOKEN =
+        "CBGCGE0DKKBJUTAOBNWEWTGPXGDXTFVVTAGNNRYIHOGTLVBJAOWUXCIBXKCFGQJJ"
 
-    private const val queueFileName =
-        "pending_notifications.json"
+    private const val RUBIKA_CHANNEL_ID =
+        "@BarghKhanafere"
 
-    private val mutex = Mutex()
+    // =====================================================
+    // KEYWORDS (کپی از Worker)
+    // =====================================================
+    private val OUTAGE_KEYWORDS = listOf(
+        "تاریخ احتمالی قطع برق",
+        "خاموشی برنامه‌ریزی شده",
+        "برنامه خاموشی‌ها",
+        "برنامه خاموشی برنامه‌ریزی شده",
+        "خاموشی جاری",
+        "تاریخ قطع برق"
+    )
+
+    private val START_MARKERS = listOf(
+        "برنامه خاموشی برنامه‌ریزی شده",
+        "خاموشی جاری",
+        "برنامه خاموشی‌ها"
+    )
+
+    private const val queueFileName = "pending_notifications.json"
     private val sendMutex = Mutex()
-
-    // ======================================================
-    // مدت نگهداری پیام در صف: ۷ روز
-    // ======================================================
-
-    private const val QUEUE_TTL =
-        7L * 24L * 60L * 60L * 1000L
+    private val queueMutex = Mutex()
 
     fun init(appContext: Context) {
         context = appContext.applicationContext
     }
 
-    // ======================================================
-    // SEND NEW NOTIFICATION
-    // ======================================================
-
+    // =====================================================
+    // SEND
+    // =====================================================
     suspend fun send(
         app: String,
         pkg: String,
@@ -45,326 +61,247 @@ object Sender {
         text: String,
         time: Long
     ) {
+        if (RUBIKA_BOT_TOKEN.isBlank() || RUBIKA_CHANNEL_ID.isBlank()) return
+
+        // فیلتر: فقط پیام‌های حاوی کلمات کلیدی خاموشی
+        if (OUTAGE_KEYWORDS.none { text.contains(it) }) return
 
         sendMutex.withLock {
-
-            // ۵ ثانیه تأخیر
             delay(5000)
 
-            if (
-                WORKER_URL.isBlank() ||
-                SECRET_TOKEN.isBlank()
-            ) {
-                return
-            }
+            val message = buildMessage(text, time)
+            if (message.isBlank()) return
 
-            val payload =
-                JSONObject().apply {
+            val success = sendToRubika(message)
 
-                    put(
-                        "app",
-                        app
-                    )
-
-                    put(
-                        "package",
-                        pkg
-                    )
-
-                    put(
-                        "title",
-                        title
-                    )
-
-                    put(
-                        "text",
-                        text
-                    )
-
-                    put(
-                        "time",
-                        time.toString()
-                    )
+            if (!success) {
+                val payload = JSONObject().apply {
+                    put("text", text)
+                    put("time", time.toString())
                 }
-
-            val success =
-                sendToServer(payload)
-
-            if (success) {
-
-                // بدون گرفتن دوباره sendMutex
-                drainQueueLocked()
-
-            } else {
-
                 saveToQueue(payload)
+            } else {
+                drainQueueLocked()
             }
         }
     }
 
-    // ======================================================
-    // SEND TO WORKER
-    // ======================================================
-
-    private suspend fun sendToServer(
-        payload: JSONObject
-    ): Boolean {
-
+    // =====================================================
+    // SEND TO RUBIKA
+    // =====================================================
+    private suspend fun sendToRubika(message: String): Boolean {
         return withContext(Dispatchers.IO) {
-
-            var conn:
-                HttpURLConnection? = null
-
+            var conn: HttpURLConnection? = null
             try {
-
-                val url =
-                    URL(WORKER_URL)
-
-                conn =
-                    url.openConnection()
-                        as HttpURLConnection
-
-                conn.requestMethod =
-                    "POST"
-
-                conn.setRequestProperty(
-                    "Content-Type",
-                    "application/json"
-                )
-
-                conn.setRequestProperty(
-                    "X-API-Key",
-                    SECRET_TOKEN
-                )
-
-                conn.connectTimeout =
-                    10000
-
-                conn.readTimeout =
-                    10000
-
-                conn.doOutput =
-                    true
-
-                OutputStreamWriter(
-                    conn.outputStream
-                ).use { writer ->
-
-                    writer.write(
-                        payload.toString()
-                    )
-
-                    writer.flush()
+                val url = URL("https://botapi.rubika.ir/v3/$RUBIKA_BOT_TOKEN/sendMessage")
+                val payload = JSONObject().apply {
+                    put("chat_id", RUBIKA_CHANNEL_ID)
+                    put("text", message)
+                    put("random_id", UUID.randomUUID().toString())
                 }
 
-                val code =
-                    conn.responseCode
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.doOutput = true
 
-                // HTTP 2xx = موفق
-                code in 200..299
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                    it.write(payload.toString())
+                    it.flush()
+                }
 
-            } catch (_: Exception) {
-
-                false
-
-            } finally {
-
-                conn?.disconnect()
-            }
-        }
-    }
-
-    // ======================================================
-    // SAVE TO QUEUE
-    // ======================================================
-
-    private suspend fun saveToQueue(
-        payload: JSONObject
-    ) {
-
-        mutex.withLock {
-
-            withContext(Dispatchers.IO) {
-
-                try {
-
-                    val ctx =
-                        context
-                            ?: return@withContext
-
-                    if (
-                        payload.length() <= 2
-                    ) {
-                        return@withContext
+                val code = conn.responseCode
+                val response = try {
+                    if (code in 200..399) {
+                        conn.inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    } else {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
                     }
+                } catch (_: Exception) { "" }
 
-                    // زمان ورود به صف
-                    payload.put(
-                        "queuedAt",
-                        System.currentTimeMillis()
-                    )
-
-                    val file =
-                        File(
-                            ctx.filesDir,
-                            queueFileName
-                        )
-
-                    file.appendText(
-                        payload.toString() + "\n"
-                    )
-
-                } catch (_: Exception) {
-                }
+                val jsonResp = runCatching { JSONObject(response) }.getOrNull()
+                val status = jsonResp?.optString("status") ?: ""
+                status == "OK"
+            } catch (e: Exception) {
+                false
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
         }
     }
 
-    // ======================================================
-    // DRAIN QUEUE
-    // ======================================================
+    // =====================================================
+    // BUILD MESSAGE (دقیقاً مطابق buildPlainText در Worker)
+    // =====================================================
+    private fun buildMessage(rawText: String, rawTime: Long): String {
+        val data = extractOutageData(rawText)
+        if (data.dateValue.isBlank() && data.startTime.isBlank()) return ""
+
+        val lines = mutableListOf<String>()
+
+        val title = if (data.isScheduled) {
+            "⚡ برنامه خاموشی برنامه‌ریزی‌شده"
+        } else {
+            "⚡ خاموشی جاری"
+        }
+        lines.add(title)
+
+        if (data.company.isNotBlank()) lines.add(data.company)
+        if (data.region.isNotBlank()) lines.add(data.region)
+
+        lines.add("شهرستان: شادگان")
+        lines.add("بخش: خنافره – مسیر جنوبی")
+
+        if (data.dateValue.isNotBlank()) lines.add("📅 تاریخ احتمالی قطع برق: ${data.dateValue}")
+        if (data.startTime.isNotBlank()) lines.add("🕗 ساعت احتمالی شروع: ${data.startTime}")
+        if (data.endTime.isNotBlank()) lines.add("🕙 ساعت احتمالی پایان: ${data.endTime}")
+        if (data.reason.isNotBlank()) lines.add("🔧 علت اعلام‌شده: ${data.reason}")
+
+        val dateStr = formatDate(rawTime)
+        val links = "\nhttps://t.me/BarghKhanafere\nhttps://rubika.ir/BarghKhanafere"
+        val dateLine = if (dateStr.isNotBlank()) "\n$dateStr" else ""
+
+        return lines.joinToString("\n") + links + dateLine
+    }
+
+    // =====================================================
+    // EXTRACT DATA (کپی از Worker)
+    // =====================================================
+    private data class OutageData(
+        val company: String,
+        val region: String,
+        val dateValue: String,
+        val startTime: String,
+        val endTime: String,
+        val reason: String,
+        val isScheduled: Boolean
+    )
+
+    private fun extractOutageData(rawText: String): OutageData {
+        var startIndex = -1
+        for (marker in START_MARKERS) {
+            val idx = rawText.indexOf(marker)
+            if (idx != -1 && (startIndex == -1 || idx < startIndex)) {
+                startIndex = idx
+            }
+        }
+        val text = if (startIndex != -1) rawText.substring(startIndex) else rawText
+
+        var company = ""
+        var region = ""
+        var dateValue = ""
+        var startTime = ""
+        var endTime = ""
+        var reason = ""
+
+        val isScheduled = text.contains("خاموشی برنامه‌ریزی شده") ||
+                          text.contains("برنامه خاموشی برنامه‌ریزی شده")
+
+        for (line in text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }) {
+            when {
+                line.startsWith("شرکت توزیع نیروی برق:") -> company = line
+                line.startsWith("منطقه/امور برق:") -> region = line
+                line.startsWith("تاریخ احتمالی قطع برق:") ->
+                    dateValue = line.replace("تاریخ احتمالی قطع برق:", "").trim()
+                line.startsWith("تاریخ قطع برق:") ->
+                    dateValue = line.replace("تاریخ قطع برق:", "").trim()
+                line.startsWith("ساعت شروع قطع برق:") ->
+                    startTime = line.replace("ساعت شروع قطع برق:", "").trim()
+                line.startsWith("ساعت پایان قطع برق:") ->
+                    endTime = line.replace("ساعت پایان قطع برق:", "").trim()
+                line.startsWith("علت قطع برق:") ->
+                    reason = line.replace("علت قطع برق:", "").trim()
+            }
+        }
+
+        return OutageData(company, region, dateValue, startTime, endTime, reason, isScheduled)
+    }
+
+    // =====================================================
+    // FORMAT DATE (تاریخ شمسی مطابق Worker)
+    // =====================================================
+    private fun formatDate(time: Long): String {
+        return try {
+            val sdf = SimpleDateFormat("yyyy/MM/dd", Locale("fa", "IR"))
+            sdf.timeZone = TimeZone.getTimeZone("Asia/Tehran")
+            sdf.format(Date(time))
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    // =====================================================
+    // QUEUE
+    // =====================================================
+    private suspend fun saveToQueue(payload: JSONObject) {
+        queueMutex.withLock {
+            withContext(Dispatchers.IO) {
+                try {
+                    val ctx = context ?: return@withContext
+                    val file = File(ctx.filesDir, queueFileName)
+                    file.appendText(payload.toString() + "\n")
+                } catch (_: Exception) {}
+            }
+        }
+    }
 
     suspend fun drainQueue() {
-
         sendMutex.withLock {
-
             drainQueueLocked()
         }
     }
 
-    // ======================================================
-    // DRAIN QUEUE INTERNAL
-    // بدون گرفتن دوباره sendMutex
-    // ======================================================
-
     private suspend fun drainQueueLocked() {
-
         withContext(Dispatchers.IO) {
-
             try {
+                val ctx = context ?: return@withContext
+                val file = File(ctx.filesDir, queueFileName)
+                if (!file.exists()) return@withContext
 
-                val ctx =
-                    context
-                        ?: return@withContext
-
-                val file =
-                    File(
-                        ctx.filesDir,
-                        queueFileName
-                    )
-
-                if (!file.exists()) {
-                    return@withContext
-                }
-
-                val lines =
-                    file.readLines()
-                        .toMutableList()
-
-                val iterator =
-                    lines.iterator()
-
-                var changed =
-                    false
-
-                val now =
-                    System.currentTimeMillis()
+                val lines = file.readLines().toMutableList()
+                val iterator = lines.iterator()
+                var changed = false
 
                 while (iterator.hasNext()) {
-
-                    val line =
-                        iterator.next()
-
+                    val line = iterator.next()
                     try {
+                        val json = JSONObject(line)
+                        val text = json.getString("text")
+                        val time = json.getLong("time")
 
-                        val json =
-                            JSONObject(line)
+                        delay(5000)
 
-                        // ==================================================
-                        // بررسی تاریخ انقضای پیام
-                        // ==================================================
-
-                        val queuedAt =
-                            json.optLong(
-                                "queuedAt",
-                                0L
-                            )
-
-                        if (
-                            queuedAt > 0L &&
-                            now - queuedAt >= QUEUE_TTL
-                        ) {
-
-                            // پیام بیشتر از ۷ روز در صف بوده
+                        val message = buildMessage(text, time)
+                        if (message.isBlank()) {
                             iterator.remove()
-
-                            changed =
-                                true
-
+                            changed = true
                             continue
                         }
 
-                        // ==================================================
-                        // ارسال پیام صف
-                        // ==================================================
-
-                        // ۵ ثانیه قبل از هر ارسال صف
-                        delay(5000)
-
-                        val success =
-                            sendToServer(json)
-
+                        val success = sendToRubika(message)
                         if (success) {
-
                             iterator.remove()
-
-                            changed =
-                                true
-
+                            changed = true
                         } else {
-
-                            // سرور یا اینترنت مشکل دارد.
-                            // پیام در صف باقی می‌ماند.
                             break
                         }
-
                     } catch (_: Exception) {
-
-                        // پیام خراب:
-                        // فقط همان رکورد حذف می‌شود
-                        // و صف ادامه پیدا می‌کند.
-
                         iterator.remove()
-
-                        changed =
-                            true
-
+                        changed = true
                         continue
                     }
                 }
 
-                // ==================================================
-                // ذخیره تغییرات صف
-                // ==================================================
-
                 if (changed) {
-
                     if (lines.isEmpty()) {
-
                         file.delete()
-
                     } else {
-
-                        file.writeText(
-                            lines.joinToString(
-                                "\n"
-                            ) + "\n"
-                        )
+                        file.writeText(lines.joinToString("\n") + "\n")
                     }
                 }
-
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
     }
 }
