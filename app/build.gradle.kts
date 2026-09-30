@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.example.notiforwarderPANEL"
+    namespace = "com.example.notiforwarder"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.notiforwarderPANEL"
+        applicationId = "com.example.notiforwarderiii"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
