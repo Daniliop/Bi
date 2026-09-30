@@ -20,7 +20,7 @@ object Sender {
     // RUBIKA CONFIG (در کد - بدون Secrets)
     // =====================================================
     private const val RUBIKA_BOT_TOKEN =
-        "CBGCGE0DKKBJUTAOBNWEWTGPXGDXTFVVTAGNNRYIHOGTLVBJAOWUXCIBXKCFGQJJ"
+        "CFHAEJ0WDKLCPPNAISFEKEXOCLUPBGQRANWTJWKDPPSBSFWFYJAKSNBHAWVNULKH"
 
     private const val RUBIKA_CHANNEL_ID =
         "@BarghKhanafere"
