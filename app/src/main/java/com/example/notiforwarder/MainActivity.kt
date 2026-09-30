@@ -1,4 +1,4 @@
-package com.example.notiforwarderPANEL
+package com.example.notiforwarder
 
 import android.content.Intent
 import android.os.Bundle
