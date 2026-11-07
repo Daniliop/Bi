@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.notiforwarderiii"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 7
+        versionName = "7.77"
 
         // خواندن آدرس و توکن از دستورات Gradle (که توسط Actions تزریق می‌شود)
         buildConfigField("String", "WORKER_URL", "\"${project.findProperty("workerUrl") ?: ""}\"")
