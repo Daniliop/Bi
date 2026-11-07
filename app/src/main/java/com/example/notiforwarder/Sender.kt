@@ -9,6 +9,7 @@ import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -44,8 +45,17 @@ object Sender {
     )
 
     private const val queueFileName = "pending_notifications.json"
+
+    // =====================================================
+    // DEDUP CONFIG (ضدتکرار)
+    // =====================================================
+    private const val dedupFileName = "sent_outages.txt"
+    private const val DEDUP_TTL = 7L * 24L * 60L * 60L * 1000L   // ۷ روز
+    private const val MAX_DEDUP_KEYS = 500
+
     private val sendMutex = Mutex()
     private val queueMutex = Mutex()
+    private val dedupMutex = Mutex()
 
     fun init(appContext: Context) {
         context = appContext.applicationContext
@@ -66,11 +76,20 @@ object Sender {
         // فیلتر: فقط پیام‌های حاوی کلمات کلیدی خاموشی
         if (OUTAGE_KEYWORDS.none { text.contains(it) }) return
 
+        // =================================================
+        // بررسی تکرار (سریع، قبل از هر کاری)
+        // =================================================
+        val dedupKey = generateDedupKey(text)
+        if (isDuplicate(dedupKey)) return
+
         sendMutex.withLock {
             delay(5000)
 
             val message = buildMessage(text, time)
-            if (message.isBlank()) return
+            if (message.isBlank()) return@withLock
+
+            // دوباره چک کن (شاید در طول delay ثبت شده باشه)
+            if (isDuplicate(dedupKey)) return@withLock
 
             val success = sendToRubika(message)
 
@@ -78,9 +97,11 @@ object Sender {
                 val payload = JSONObject().apply {
                     put("text", text)
                     put("time", time.toString())
+                    put("dedupKey", dedupKey)
                 }
                 saveToQueue(payload)
             } else {
+                markAsSent(dedupKey)
                 drainQueueLocked()
             }
         }
@@ -233,6 +254,97 @@ object Sender {
     }
 
     // =====================================================
+    // DEDUP: ساخت کلید یکتا از محتوای پیام (روش الف)
+    // =====================================================
+    private fun generateDedupKey(rawText: String): String {
+        return try {
+            // از محتوای استخراج‌شده استفاده می‌کنیم (ثابت‌تره)
+            val data = extractOutageData(rawText)
+            val content = "${data.dateValue}|${data.startTime}|${data.endTime}|${data.reason}|${data.isScheduled}"
+
+            // SHA-256 hash
+            val digest = MessageDigest.getInstance("SHA-256")
+            val hashBytes = digest.digest(content.toByteArray(Charsets.UTF_8))
+            hashBytes.joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            // در صورت خطا، از hash متن خام استفاده کن
+            rawText.hashCode().toString()
+        }
+    }
+
+    // =====================================================
+    // DEDUP: بررسی تکراری بودن
+    // =====================================================
+    private suspend fun isDuplicate(key: String): Boolean {
+        val ctx = context ?: return false
+        return dedupMutex.withLock {
+            withContext(Dispatchers.IO) {
+                try {
+                    val file = File(ctx.filesDir, dedupFileName)
+                    if (!file.exists()) return@withContext false
+
+                    val now = System.currentTimeMillis()
+                    val lines = file.readLines()
+
+                    lines.any { line ->
+                        val parts = line.split("|")
+                        if (parts.size == 2) {
+                            val savedKey = parts[0]
+                            val savedTime = parts[1].toLongOrNull() ?: 0L
+                            savedKey == key && (now - savedTime) < DEDUP_TTL
+                        } else false
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+    }
+
+    // =====================================================
+    // DEDUP: علامت‌گذاری + پاک‌سازی کلیدهای قدیمی
+    // =====================================================
+    private suspend fun markAsSent(key: String) {
+        if (key.isBlank()) return
+        val ctx = context ?: return
+
+        dedupMutex.withLock {
+            withContext(Dispatchers.IO) {
+                try {
+                    val file = File(ctx.filesDir, dedupFileName)
+                    val now = System.currentTimeMillis()
+
+                    val lines = if (file.exists()) file.readLines() else emptyList()
+
+                    // حذف کلیدهای منقضی (قدیمی‌تر از ۷ روز)
+                    val cleaned = lines.filter { line ->
+                        val parts = line.split("|")
+                        if (parts.size == 2) {
+                            val time = parts[1].toLongOrNull() ?: 0L
+                            (now - time) < DEDUP_TTL
+                        } else false
+                    }.toMutableList()
+
+                    // حذف کلید قدیمی اگه وجود داشت (جلوگیری از تکرار)
+                    cleaned.removeAll { it.startsWith("$key|") }
+
+                    // افزودن کلید جدید
+                    cleaned.add("$key|$now")
+
+                    // نگه‌داری فقط N کلید آخر
+                    val final = if (cleaned.size > MAX_DEDUP_KEYS) {
+                        cleaned.takeLast(MAX_DEDUP_KEYS)
+                    } else {
+                        cleaned
+                    }
+
+                    file.writeText(final.joinToString("\n"))
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    // =====================================================
     // QUEUE
     // =====================================================
     private suspend fun saveToQueue(payload: JSONObject) {
@@ -270,6 +382,14 @@ object Sender {
                         val json = JSONObject(line)
                         val text = json.getString("text")
                         val time = json.getLong("time")
+                        val dedupKey = json.optString("dedupKey", "")
+
+                        // بررسی تکرار
+                        if (dedupKey.isNotBlank() && isDuplicate(dedupKey)) {
+                            iterator.remove()
+                            changed = true
+                            continue
+                        }
 
                         delay(5000)
 
@@ -282,6 +402,9 @@ object Sender {
 
                         val success = sendToRubika(message)
                         if (success) {
+                            if (dedupKey.isNotBlank()) {
+                                markAsSent(dedupKey)
+                            }
                             iterator.remove()
                             changed = true
                         } else {
