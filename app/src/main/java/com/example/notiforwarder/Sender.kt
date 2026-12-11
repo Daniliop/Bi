@@ -27,21 +27,28 @@ object Sender {
         "@BarghKhanafere"
 
     // =====================================================
-    // KEYWORDS (کپی از Worker)
+    // EITAA CONFIG (در کد - بدون Secrets)
+    // =====================================================
+    private const val EITAA_BOT_TOKEN =
+        "bot545409:73a861ae-7c79-4399-83bb-f13f6c0690a2"
+
+    private const val EITAA_CHAT_ID =
+        "11324126"
+
+    // =====================================================
+    // KEYWORDS (شامل همه فرمت‌ها)
     // =====================================================
     private val OUTAGE_KEYWORDS = listOf(
         "تاریخ احتمالی قطع برق",
+        "تاریخ قطع احتمالی برق",
         "خاموشی برنامه‌ریزی شده",
+        "خاموشی برنامه ریزی شده",
         "برنامه خاموشی‌ها",
+        "برنامه خاموشی ها",
         "برنامه خاموشی برنامه‌ریزی شده",
+        "برنامه خاموشی برنامه ریزی شده",
         "خاموشی جاری",
         "تاریخ قطع برق"
-    )
-
-    private val START_MARKERS = listOf(
-        "برنامه خاموشی برنامه‌ریزی شده",
-        "خاموشی جاری",
-        "برنامه خاموشی‌ها"
     )
 
     private const val queueFileName = "pending_notifications.json"
@@ -50,7 +57,7 @@ object Sender {
     // DEDUP CONFIG (ضدتکرار)
     // =====================================================
     private const val dedupFileName = "sent_outages.txt"
-    private const val DEDUP_TTL = 7L * 24L * 60L * 60L * 1000L   // ۷ روز
+    private const val DEDUP_TTL = 7L * 24L * 60L * 60L * 1000L
     private const val MAX_DEDUP_KEYS = 500
 
     private val sendMutex = Mutex()
@@ -71,38 +78,50 @@ object Sender {
         text: String,
         time: Long
     ) {
-        if (RUBIKA_BOT_TOKEN.isBlank() || RUBIKA_CHANNEL_ID.isBlank()) return
+        val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
+        val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
+
+        if (!rubikaEnabled && !eitaaEnabled) return
 
         // فیلتر: فقط پیام‌های حاوی کلمات کلیدی خاموشی
         if (OUTAGE_KEYWORDS.none { text.contains(it) }) return
 
-        // =================================================
-        // بررسی تکرار (سریع، قبل از هر کاری)
-        // =================================================
-        val dedupKey = generateDedupKey(text)
+        // استخراج همه‌ی خاموشی‌ها (پشتیبانی از چند بلوک)
+        val outages = extractAllOutages(text)
+        if (outages.isEmpty()) return
+
+        for (outage in outages) {
+            processSingleOutage(outage, time)
+        }
+    }
+
+    // =====================================================
+    // PROCESS ONE OUTAGE
+    // =====================================================
+    private suspend fun processSingleOutage(outage: OutageData, time: Long) {
+        val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
+        val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
+        if (!rubikaEnabled && !eitaaEnabled) return
+
+        val dedupKey = generateDedupKey(outage)
         if (isDuplicate(dedupKey)) return
 
         sendMutex.withLock {
             delay(5000)
 
-            val message = buildMessage(text, time)
-            if (message.isBlank()) return@withLock
-
-            // دوباره چک کن (شاید در طول delay ثبت شده باشه)
             if (isDuplicate(dedupKey)) return@withLock
 
-            val success = sendToRubika(message)
+            val message = buildMessage(outage, time)
+            if (message.isBlank()) return@withLock
 
-            if (!success) {
-                val payload = JSONObject().apply {
-                    put("text", text)
-                    put("time", time.toString())
-                    put("dedupKey", dedupKey)
-                }
-                saveToQueue(payload)
-            } else {
+            val rubikaOk = if (rubikaEnabled) sendToRubika(message) else false
+            val eitaaOk = if (eitaaEnabled) sendToEitaa(message) else false
+
+            if (rubikaOk || eitaaOk) {
                 markAsSent(dedupKey)
                 drainQueueLocked()
+            } else {
+                saveOutageToQueue(outage, time, dedupKey)
             }
         }
     }
@@ -154,10 +173,58 @@ object Sender {
     }
 
     // =====================================================
-    // BUILD MESSAGE (دقیقاً مطابق buildPlainText در Worker)
+    // SEND TO EITAA
     // =====================================================
-    private fun buildMessage(rawText: String, rawTime: Long): String {
-        val data = extractOutageData(rawText)
+    private suspend fun sendToEitaa(message: String): Boolean {
+        return withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://eitaayar.ir/api/$EITAA_BOT_TOKEN/sendMessage")
+
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.doOutput = true
+
+                val json = JSONObject()
+                try {
+                    json.put("chat_id", EITAA_CHAT_ID.toLong())
+                } catch (_: Exception) {
+                    json.put("chat_id", EITAA_CHAT_ID)
+                }
+                json.put("text", message)
+
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                    it.write(json.toString())
+                    it.flush()
+                }
+
+                val code = conn.responseCode
+                val response = try {
+                    if (code in 200..399) {
+                        conn.inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    } else {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    }
+                } catch (_: Exception) { "" }
+
+                runCatching {
+                    JSONObject(response).optBoolean("ok", false)
+                }.getOrDefault(false)
+            } catch (e: Exception) {
+                false
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    // =====================================================
+    // BUILD MESSAGE
+    // =====================================================
+    private fun buildMessage(data: OutageData, rawTime: Long): String {
         if (data.dateValue.isBlank() && data.startTime.isBlank()) return ""
 
         val lines = mutableListOf<String>()
@@ -188,7 +255,7 @@ object Sender {
     }
 
     // =====================================================
-    // EXTRACT DATA (کپی از Worker)
+    // OUTAGE DATA
     // =====================================================
     private data class OutageData(
         val company: String,
@@ -200,48 +267,126 @@ object Sender {
         val isScheduled: Boolean
     )
 
-    private fun extractOutageData(rawText: String): OutageData {
-        var startIndex = -1
-        for (marker in START_MARKERS) {
-            val idx = rawText.indexOf(marker)
-            if (idx != -1 && (startIndex == -1 || idx < startIndex)) {
-                startIndex = idx
-            }
-        }
-        val text = if (startIndex != -1) rawText.substring(startIndex) else rawText
+    // =====================================================
+    // EXTRACT ALL OUTAGES (پشتیبانی از چند بلوک)
+    // =====================================================
+    private fun extractAllOutages(rawText: String): List<OutageData> {
+        // نرمال‌سازی
+        val text = rawText
+            .replace("\u200c", " ")
+            .replace("\u200f", "")
+            .replace("\u200e", "")
 
+        // استخراج هدر
         var company = ""
         var region = ""
-        var dateValue = ""
-        var startTime = ""
-        var endTime = ""
-        var reason = ""
+        var hasScheduledKeyword = false
 
-        val isScheduled = text.contains("خاموشی برنامه‌ریزی شده") ||
-                          text.contains("برنامه خاموشی برنامه‌ریزی شده")
-
-        for (line in text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }) {
+        for (line in text.split("\n")) {
+            val cleaned = stripLeadingEmoji(line)
             when {
-                line.startsWith("شرکت توزیع نیروی برق:") -> company = line
-                line.startsWith("منطقه/امور برق:") -> region = line
-                line.startsWith("تاریخ احتمالی قطع برق:") ->
-                    dateValue = line.replace("تاریخ احتمالی قطع برق:", "").trim()
-                line.startsWith("تاریخ قطع برق:") ->
-                    dateValue = line.replace("تاریخ قطع برق:", "").trim()
-                line.startsWith("ساعت شروع قطع برق:") ->
-                    startTime = line.replace("ساعت شروع قطع برق:", "").trim()
-                line.startsWith("ساعت پایان قطع برق:") ->
-                    endTime = line.replace("ساعت پایان قطع برق:", "").trim()
-                line.startsWith("علت قطع برق:") ->
-                    reason = line.replace("علت قطع برق:", "").trim()
+                cleaned.startsWith("شرکت توزیع نیروی برق:") -> company = cleaned
+                cleaned.startsWith("منطقه/امور برق:") -> region = cleaned
+                cleaned.startsWith("شهر:") -> region = "شهر: " + cleaned.removePrefix("شهر:").trim()
+                cleaned.contains("برنامه ریزی شده") || cleaned.contains("برنامه‌ریزی شده") ->
+                    hasScheduledKeyword = true
             }
         }
 
-        return OutageData(company, region, dateValue, startTime, endTime, reason, isScheduled)
+        // استخراج همه‌ی خاموشی‌ها
+        val outages = mutableListOf<OutageData>()
+        var currentDate = ""
+        var currentStart = ""
+        var currentEnd = ""
+        var currentReason = ""
+
+        fun flushCurrent() {
+            if (currentDate.isNotBlank() || currentStart.isNotBlank()) {
+                outages.add(
+                    OutageData(
+                        company = company,
+                        region = region,
+                        dateValue = currentDate,
+                        startTime = currentStart,
+                        endTime = currentEnd,
+                        reason = currentReason,
+                        isScheduled = hasScheduledKeyword
+                    )
+                )
+            }
+        }
+
+        for (line in text.split("\n")) {
+            val cleaned = stripLeadingEmoji(line)
+            when {
+                cleaned.startsWith("تاریخ قطع احتمالی برق:") -> {
+                    flushCurrent()
+                    currentDate = cleaned.removePrefix("تاریخ قطع احتمالی برق:").trim()
+                    currentStart = ""
+                    currentEnd = ""
+                    currentReason = ""
+                }
+                cleaned.startsWith("تاریخ احتمالی قطع برق:") -> {
+                    flushCurrent()
+                    currentDate = cleaned.removePrefix("تاریخ احتمالی قطع برق:").trim()
+                    currentStart = ""
+                    currentEnd = ""
+                    currentReason = ""
+                }
+                cleaned.startsWith("تاریخ قطع برق:") -> {
+                    flushCurrent()
+                    currentDate = cleaned.removePrefix("تاریخ قطع برق:").trim()
+                    currentStart = ""
+                    currentEnd = ""
+                    currentReason = ""
+                }
+                cleaned.startsWith("ساعت شروع قطع برق:") ->
+                    currentStart = cleaned.removePrefix("ساعت شروع قطع برق:").trim()
+                cleaned.startsWith("ساعت پایان قطع برق:") ->
+                    currentEnd = cleaned.removePrefix("ساعت پایان قطع برق:").trim()
+                cleaned.startsWith("علت قطع برق:") ->
+                    currentReason = cleaned.removePrefix("علت قطع برق:").trim()
+            }
+        }
+        flushCurrent()
+
+        return outages
     }
 
     // =====================================================
-    // FORMAT DATE (تاریخ شمسی مطابق Worker)
+    // STRIP LEADING EMOJI
+    // =====================================================
+    private fun stripLeadingEmoji(s: String): String {
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            val code = c.code
+
+            // Emoji surrogate pair
+            if (code in 0xD800..0xDBFF && i + 1 < s.length) {
+                i += 2
+                continue
+            }
+            if (code in 0xDC00..0xDFFF) { i++; continue }
+            // Misc Symbols and Pictographs
+            if (code in 0x2600..0x27BF) { i++; continue }
+            // Arrows and other symbols
+            if (code in 0x2190..0x21FF) { i++; continue }
+            if (code in 0x2B00..0x2BFF) { i++; continue }
+            if (code in 0x1F000..0x1FFFF) { i++; continue }
+            // Variation selectors
+            if (code in 0xFE00..0xFE0F) { i++; continue }
+            // ZWJ
+            if (code == 0x200D) { i++; continue }
+            // Whitespace
+            if (c == ' ' || c == '\t') { i++; continue }
+            break
+        }
+        return s.substring(i).replace("*", "").trim()
+    }
+
+    // =====================================================
+    // FORMAT DATE
     // =====================================================
     private fun formatDate(time: Long): String {
         return try {
@@ -254,27 +399,19 @@ object Sender {
     }
 
     // =====================================================
-    // DEDUP: ساخت کلید یکتا از محتوای پیام (روش الف)
+    // DEDUP KEY
     // =====================================================
-    private fun generateDedupKey(rawText: String): String {
+    private fun generateDedupKey(data: OutageData): String {
         return try {
-            // از محتوای استخراج‌شده استفاده می‌کنیم (ثابت‌تره)
-            val data = extractOutageData(rawText)
-            val content = "${data.dateValue}|${data.startTime}|${data.endTime}|${data.reason}|${data.isScheduled}"
-
-            // SHA-256 hash
+            val content = "${data.dateValue}|${data.startTime}|${data.endTime}|${data.reason}"
             val digest = MessageDigest.getInstance("SHA-256")
             val hashBytes = digest.digest(content.toByteArray(Charsets.UTF_8))
             hashBytes.joinToString("") { "%02x".format(it) }
         } catch (e: Exception) {
-            // در صورت خطا، از hash متن خام استفاده کن
-            rawText.hashCode().toString()
+            "${data.dateValue}${data.startTime}${data.endTime}".hashCode().toString()
         }
     }
 
-    // =====================================================
-    // DEDUP: بررسی تکراری بودن
-    // =====================================================
     private suspend fun isDuplicate(key: String): Boolean {
         val ctx = context ?: return false
         return dedupMutex.withLock {
@@ -301,9 +438,6 @@ object Sender {
         }
     }
 
-    // =====================================================
-    // DEDUP: علامت‌گذاری + پاک‌سازی کلیدهای قدیمی
-    // =====================================================
     private suspend fun markAsSent(key: String) {
         if (key.isBlank()) return
         val ctx = context ?: return
@@ -316,7 +450,6 @@ object Sender {
 
                     val lines = if (file.exists()) file.readLines() else emptyList()
 
-                    // حذف کلیدهای منقضی (قدیمی‌تر از ۷ روز)
                     val cleaned = lines.filter { line ->
                         val parts = line.split("|")
                         if (parts.size == 2) {
@@ -325,13 +458,9 @@ object Sender {
                         } else false
                     }.toMutableList()
 
-                    // حذف کلید قدیمی اگه وجود داشت (جلوگیری از تکرار)
                     cleaned.removeAll { it.startsWith("$key|") }
-
-                    // افزودن کلید جدید
                     cleaned.add("$key|$now")
 
-                    // نگه‌داری فقط N کلید آخر
                     val final = if (cleaned.size > MAX_DEDUP_KEYS) {
                         cleaned.takeLast(MAX_DEDUP_KEYS)
                     } else {
@@ -347,11 +476,22 @@ object Sender {
     // =====================================================
     // QUEUE
     // =====================================================
-    private suspend fun saveToQueue(payload: JSONObject) {
+    private suspend fun saveOutageToQueue(outage: OutageData, time: Long, dedupKey: String) {
         queueMutex.withLock {
             withContext(Dispatchers.IO) {
                 try {
                     val ctx = context ?: return@withContext
+                    val payload = JSONObject().apply {
+                        put("company", outage.company)
+                        put("region", outage.region)
+                        put("dateValue", outage.dateValue)
+                        put("startTime", outage.startTime)
+                        put("endTime", outage.endTime)
+                        put("reason", outage.reason)
+                        put("isScheduled", outage.isScheduled)
+                        put("time", time.toString())
+                        put("dedupKey", dedupKey)
+                    }
                     val file = File(ctx.filesDir, queueFileName)
                     file.appendText(payload.toString() + "\n")
                 } catch (_: Exception) {}
@@ -372,6 +512,9 @@ object Sender {
                 val file = File(ctx.filesDir, queueFileName)
                 if (!file.exists()) return@withContext
 
+                val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
+                val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
+
                 val lines = file.readLines().toMutableList()
                 val iterator = lines.iterator()
                 var changed = false
@@ -380,31 +523,39 @@ object Sender {
                     val line = iterator.next()
                     try {
                         val json = JSONObject(line)
-                        val text = json.getString("text")
-                        val time = json.getLong("time")
                         val dedupKey = json.optString("dedupKey", "")
 
-                        // بررسی تکرار
                         if (dedupKey.isNotBlank() && isDuplicate(dedupKey)) {
                             iterator.remove()
                             changed = true
                             continue
                         }
 
+                        val outage = OutageData(
+                            company = json.optString("company", ""),
+                            region = json.optString("region", ""),
+                            dateValue = json.optString("dateValue", ""),
+                            startTime = json.optString("startTime", ""),
+                            endTime = json.optString("endTime", ""),
+                            reason = json.optString("reason", ""),
+                            isScheduled = json.optBoolean("isScheduled", false)
+                        )
+                        val time = json.optLong("time", System.currentTimeMillis())
+
                         delay(5000)
 
-                        val message = buildMessage(text, time)
+                        val message = buildMessage(outage, time)
                         if (message.isBlank()) {
                             iterator.remove()
                             changed = true
                             continue
                         }
 
-                        val success = sendToRubika(message)
-                        if (success) {
-                            if (dedupKey.isNotBlank()) {
-                                markAsSent(dedupKey)
-                            }
+                        val rubikaOk = if (rubikaEnabled) sendToRubika(message) else false
+                        val eitaaOk = if (eitaaEnabled) sendToEitaa(message) else false
+
+                        if (rubikaOk || eitaaOk) {
+                            if (dedupKey.isNotBlank()) markAsSent(dedupKey)
                             iterator.remove()
                             changed = true
                         } else {
