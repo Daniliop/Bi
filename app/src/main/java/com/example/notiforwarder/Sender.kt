@@ -21,19 +21,19 @@ object Sender {
     // RUBIKA CONFIG
     // =====================================================
     private const val RUBIKA_BOT_TOKEN =
-        "CFHAEJ0WDKLCPPNAISFEKEXOCLUPBGQRANWTJWKDPPSBSFWFYJAKSNBHAWVNULKH"
+        "YOUR_RUBIKA_BOT_TOKEN"
 
     private const val RUBIKA_CHANNEL_ID =
-        "@BarghKhanafere"
+        "YOUR_RUBIKA_BOT_TOKEN"
 
     // =====================================================
     // EITAA CONFIG
     // =====================================================
     private const val EITAA_BOT_TOKEN =
-        "bot545409:73a861ae-7c79-4399-83bb-f13f6c0690a2"
+        "YOUR_RUBIKA_BOT_TOKEN"
 
     private const val EITAA_CHAT_ID =
-        "11324126"
+        "YOUR_RUBIKA_BOT_TOKEN"
 
     // =====================================================
     // WORKER CONFIG (تزریق از Gradle)
