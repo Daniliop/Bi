@@ -6,7 +6,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="NotiForwarderibnm"
+        android:label="NotiForwarderiiibnm"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.Light.NoActionBar">
 
