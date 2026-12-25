@@ -18,7 +18,7 @@ object Sender {
     private var context: Context? = null
 
     // =====================================================
-    // RUBIKA CONFIG (در کد - بدون Secrets)
+    // RUBIKA CONFIG
     // =====================================================
     private const val RUBIKA_BOT_TOKEN =
         "CFHAEJ0WDKLCPPNAISFEKEXOCLUPBGQRANWTJWKDPPSBSFWFYJAKSNBHAWVNULKH"
@@ -27,7 +27,7 @@ object Sender {
         "@BarghKhanafere"
 
     // =====================================================
-    // EITAA CONFIG (در کد - بدون Secrets)
+    // EITAA CONFIG
     // =====================================================
     private const val EITAA_BOT_TOKEN =
         "bot545409:73a861ae-7c79-4399-83bb-f13f6c0690a2"
@@ -36,7 +36,19 @@ object Sender {
         "11324126"
 
     // =====================================================
-    // KEYWORDS (شامل همه فرمت‌ها)
+    // WORKER CONFIG (تزریق از Gradle)
+    // =====================================================
+    private val workerUrl: String
+        get() = BuildConfig.WORKER_URL
+
+    private val secretToken: String
+        get() = BuildConfig.SECRET_TOKEN
+
+    private val workerEnabled: Boolean
+        get() = workerUrl.isNotBlank() && secretToken.isNotBlank()
+
+    // =====================================================
+    // KEYWORDS
     // =====================================================
     private val OUTAGE_KEYWORDS = listOf(
         "تاریخ احتمالی قطع برق",
@@ -54,7 +66,7 @@ object Sender {
     private const val queueFileName = "pending_notifications.json"
 
     // =====================================================
-    // DEDUP CONFIG (ضدتکرار)
+    // DEDUP CONFIG (ضدتکرار مشترک بین روبیکا، ایتا، ورکر)
     // =====================================================
     private const val dedupFileName = "sent_outages.txt"
     private const val DEDUP_TTL = 7L * 24L * 60L * 60L * 1000L
@@ -64,12 +76,21 @@ object Sender {
     private val queueMutex = Mutex()
     private val dedupMutex = Mutex()
 
+    // =====================================================
+    // ENABLED FLAGS
+    // =====================================================
+    private val rubikaEnabled: Boolean
+        get() = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
+
+    private val eitaaEnabled: Boolean
+        get() = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
+
     fun init(appContext: Context) {
         context = appContext.applicationContext
     }
 
     // =====================================================
-    // SEND
+    // SEND (entry point)
     // =====================================================
     suspend fun send(
         app: String,
@@ -78,30 +99,25 @@ object Sender {
         text: String,
         time: Long
     ) {
-        val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
-        val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
-
-        if (!rubikaEnabled && !eitaaEnabled) return
+        if (!rubikaEnabled && !eitaaEnabled && !workerEnabled) return
 
         // فیلتر: فقط پیام‌های حاوی کلمات کلیدی خاموشی
         if (OUTAGE_KEYWORDS.none { text.contains(it) }) return
 
-        // استخراج همه‌ی خاموشی‌ها (پشتیبانی از چند بلوک)
+        // استخراج همه‌ی خاموشی‌ها
         val outages = extractAllOutages(text)
         if (outages.isEmpty()) return
 
         for (outage in outages) {
-            processSingleOutage(outage, time)
+            processSingleOutage(outage, time, text)
         }
     }
 
     // =====================================================
     // PROCESS ONE OUTAGE
     // =====================================================
-    private suspend fun processSingleOutage(outage: OutageData, time: Long) {
-        val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
-        val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
-        if (!rubikaEnabled && !eitaaEnabled) return
+    private suspend fun processSingleOutage(outage: OutageData, time: Long, rawText: String) {
+        if (!rubikaEnabled && !eitaaEnabled && !workerEnabled) return
 
         val dedupKey = generateDedupKey(outage)
         if (isDuplicate(dedupKey)) return
@@ -116,12 +132,14 @@ object Sender {
 
             val rubikaOk = if (rubikaEnabled) sendToRubika(message) else false
             val eitaaOk = if (eitaaEnabled) sendToEitaa(message) else false
+            val workerOk = if (workerEnabled) sendToWorker(rawText, time) else false
 
-            if (rubikaOk || eitaaOk) {
+            // dedup مشترک: اگر یکی موفق شد، کلید ثبت می‌شود
+            if (rubikaOk || eitaaOk || workerOk) {
                 markAsSent(dedupKey)
                 drainQueueLocked()
             } else {
-                saveOutageToQueue(outage, time, dedupKey)
+                saveOutageToQueue(outage, time, dedupKey, rawText)
             }
         }
     }
@@ -222,6 +240,53 @@ object Sender {
     }
 
     // =====================================================
+    // SEND TO WORKER (متن خام + time)
+    // =====================================================
+    private suspend fun sendToWorker(rawText: String, time: Long): Boolean {
+        if (!workerEnabled) return false
+        if (rawText.isBlank()) return false
+
+        return withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                val payload = JSONObject().apply {
+                    put("text", rawText)
+                    put("time", time.toString())
+                }
+
+                val url = URL(workerUrl)
+                conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                conn.setRequestProperty("X-API-Key", secretToken)
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
+                conn.doOutput = true
+
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                    it.write(payload.toString())
+                    it.flush()
+                }
+
+                val code = conn.responseCode
+                try {
+                    if (code in 200..299) {
+                        conn.inputStream?.bufferedReader()?.use { it.readText() }
+                    } else {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() }
+                    }
+                } catch (_: Exception) {}
+
+                code in 200..299
+            } catch (e: Exception) {
+                false
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    // =====================================================
     // BUILD MESSAGE
     // =====================================================
     private fun buildMessage(data: OutageData, rawTime: Long): String {
@@ -268,16 +333,14 @@ object Sender {
     )
 
     // =====================================================
-    // EXTRACT ALL OUTAGES (پشتیبانی از چند بلوک)
+    // EXTRACT ALL OUTAGES
     // =====================================================
     private fun extractAllOutages(rawText: String): List<OutageData> {
-        // نرمال‌سازی
         val text = rawText
             .replace("\u200c", " ")
             .replace("\u200f", "")
             .replace("\u200e", "")
 
-        // استخراج هدر
         var company = ""
         var region = ""
         var hasScheduledKeyword = false
@@ -293,7 +356,6 @@ object Sender {
             }
         }
 
-        // استخراج همه‌ی خاموشی‌ها
         val outages = mutableListOf<OutageData>()
         var currentDate = ""
         var currentStart = ""
@@ -362,23 +424,17 @@ object Sender {
             val c = s[i]
             val code = c.code
 
-            // Emoji surrogate pair
             if (code in 0xD800..0xDBFF && i + 1 < s.length) {
                 i += 2
                 continue
             }
             if (code in 0xDC00..0xDFFF) { i++; continue }
-            // Misc Symbols and Pictographs
             if (code in 0x2600..0x27BF) { i++; continue }
-            // Arrows and other symbols
             if (code in 0x2190..0x21FF) { i++; continue }
             if (code in 0x2B00..0x2BFF) { i++; continue }
             if (code in 0x1F000..0x1FFFF) { i++; continue }
-            // Variation selectors
             if (code in 0xFE00..0xFE0F) { i++; continue }
-            // ZWJ
             if (code == 0x200D) { i++; continue }
-            // Whitespace
             if (c == ' ' || c == '\t') { i++; continue }
             break
         }
@@ -399,7 +455,7 @@ object Sender {
     }
 
     // =====================================================
-    // DEDUP KEY
+    // DEDUP KEY (مشترک بین روبیکا، ایتا، ورکر)
     // =====================================================
     private fun generateDedupKey(data: OutageData): String {
         return try {
@@ -476,7 +532,7 @@ object Sender {
     // =====================================================
     // QUEUE
     // =====================================================
-    private suspend fun saveOutageToQueue(outage: OutageData, time: Long, dedupKey: String) {
+    private suspend fun saveOutageToQueue(outage: OutageData, time: Long, dedupKey: String, rawText: String) {
         queueMutex.withLock {
             withContext(Dispatchers.IO) {
                 try {
@@ -491,6 +547,7 @@ object Sender {
                         put("isScheduled", outage.isScheduled)
                         put("time", time.toString())
                         put("dedupKey", dedupKey)
+                        put("rawText", rawText)
                     }
                     val file = File(ctx.filesDir, queueFileName)
                     file.appendText(payload.toString() + "\n")
@@ -511,9 +568,6 @@ object Sender {
                 val ctx = context ?: return@withContext
                 val file = File(ctx.filesDir, queueFileName)
                 if (!file.exists()) return@withContext
-
-                val rubikaEnabled = !RUBIKA_BOT_TOKEN.startsWith("YOUR_") && RUBIKA_BOT_TOKEN.isNotBlank()
-                val eitaaEnabled = !EITAA_BOT_TOKEN.startsWith("YOUR_") && EITAA_BOT_TOKEN.isNotBlank()
 
                 val lines = file.readLines().toMutableList()
                 val iterator = lines.iterator()
@@ -541,6 +595,7 @@ object Sender {
                             isScheduled = json.optBoolean("isScheduled", false)
                         )
                         val time = json.optLong("time", System.currentTimeMillis())
+                        val rawText = json.optString("rawText", "")
 
                         delay(5000)
 
@@ -553,8 +608,9 @@ object Sender {
 
                         val rubikaOk = if (rubikaEnabled) sendToRubika(message) else false
                         val eitaaOk = if (eitaaEnabled) sendToEitaa(message) else false
+                        val workerOk = if (workerEnabled) sendToWorker(rawText, time) else false
 
-                        if (rubikaOk || eitaaOk) {
+                        if (rubikaOk || eitaaOk || workerOk) {
                             if (dedupKey.isNotBlank()) markAsSent(dedupKey)
                             iterator.remove()
                             changed = true
