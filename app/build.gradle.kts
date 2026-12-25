@@ -8,7 +8,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.notiforwarderiiiii"
+        applicationId = "com.example.notiforwarderiiibnm"
         minSdk = 26
         targetSdk = 34
         versionCode = 7
